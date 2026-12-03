@@ -548,18 +548,19 @@ def tif_info(req: HojaRutaReq):
             validos = np.isfinite(arr).all(axis=0)
             vmin, vmax = np.nanpercentile(arr, [2, 98])
             fig, ax = plt.subplots(figsize=(4, 4))
-            # Fuera de la cuenca no hay datos: se pinta negro, como si no existiera.
-            ax.set_facecolor("black")
+            # Fuera de la cuenca no hay datos: queda en blanco sobre fondo blanco.
+            ax.set_facecolor("white")
             if canales == 3:
                 rgb = np.moveaxis(arr, 0, -1)
                 rgb = np.clip((rgb - vmin) / max(vmax - vmin, 1e-9), 0, 1)
-                # Fuera de la cuenca (sin datos) se pinta negro.
-                rgb = np.nan_to_num(rgb, nan=0.0) * validos[..., None]
+                # Fuera de la cuenca (sin datos) se pinta blanco.
+                rgb = np.nan_to_num(rgb, nan=1.0)
+                rgb[~validos] = 1.0
                 ax.imshow(np.clip(rgb, 0, 1))
                 titulo = "RGB (primeras 3 bandas)"
             else:
                 cmap = plt.get_cmap("viridis").copy()
-                cmap.set_bad("black")
+                cmap.set_bad("white")
                 ax.imshow(np.ma.array(arr[0], mask=~validos), cmap=cmap,
                           vmin=vmin, vmax=vmax)
                 titulo = f"{nombres[0]}"

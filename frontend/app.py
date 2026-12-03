@@ -11,6 +11,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import streamlit as st
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 
 import api
 
@@ -178,6 +179,14 @@ def _resumen_columnas_tif(info):
                    f"posición: {', '.join(sin_nombre)}. Verifica que el orden sea correcto.")
 
 
+def _fig_a_png(fig, dpi=200):
+    """Exporta la figura a PNG en memoria, respetando su color de fondo."""
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=dpi, bbox_inches="tight", pad_inches=0.25,
+                facecolor=fig.get_facecolor())
+    return buf.getvalue()
+
+
 def _resultado_tif_grande(out):
     """Muestra el resultado de un GeoTIFF procesado por bloques.
 
@@ -199,36 +208,36 @@ def _resultado_tif_grande(out):
             malla["bounds"][0], malla["bounds"][2],
             malla["bounds"][1], malla["bounds"][3]]
         fig, ax = plt.subplots(figsize=(10, 7))
-        # Fuera de la cuenca no hay datos: se pinta negro, como si no existiera.
-        fig.patch.set_facecolor("black")
-        ax.set_facecolor("black")
+        # Fuera de la cuenca no hay datos: queda en blanco sobre fondo blanco.
         cmap = plt.get_cmap("RdYlBu_r").copy()
-        cmap.set_bad("black")
+        cmap.set_bad("white")
         im = ax.imshow(np.ma.masked_invalid(rejilla), cmap=cmap, extent=extent,
                        vmin=float(np.nanmin(rejilla)), vmax=float(np.nanmax(rejilla)),
                        interpolation="nearest")
-        cb = fig.colorbar(im, ax=ax, label="Conductividad (dS/cm)", shrink=0.85)
         ax.set_xlabel("Coordenada X (m)")
         ax.set_ylabel("Coordenada Y (m)")
         ax.set_aspect("equal")
         ax.ticklabel_format(style="plain", axis="both", useOffset=False)
         ax.tick_params(axis="x", labelrotation=30)
-        for obj in (ax, cb.ax):
-            obj.tick_params(colors="white")
-            obj.xaxis.label.set_color("white")
-            obj.yaxis.label.set_color("white")
-        cb.ax.yaxis.label.set_color("white")
-        cb.outline.set_edgecolor("white")
+        fig.tight_layout()
+        # Barra a la altura exacta del mapa: se ancla al axes del mapa.
+        divisor = make_axes_locatable(ax)
+        cax = divisor.append_axes("right", size="3.5%", pad=0.25, axes_class=plt.Axes)
+        cb = fig.colorbar(im, cax=cax, label="Conductividad (dS/cm)")
         paso = rej.get("paso", 1)
         titulo = "Conductividad — San Camilo"
         if paso > 1:
             titulo += f" (reducido ×{paso})"
-        ax.set_title(titulo, fontsize=11, color="white")
+        ax.set_title(titulo, fontsize=11)
         fig.tight_layout()
+        png_mapa = _fig_a_png(fig)
         st.pyplot(fig)
         plt.close(fig)
+        st.download_button(
+            "⬇️ Descargar mapa (PNG)", data=png_mapa, file_name="mapa_conductividad.png",
+            mime="image/png", key="png_mapa_tif")
         st.caption("Mapa de temperatura: azul = conductividad baja · rojo = alta · "
-                   "negro = sin datos (fuera de la cuenca). Los ejes son coordenadas del "
+                   "blanco = sin datos (fuera de la cuenca). Los ejes son coordenadas del "
                    "ráster; el área se recorta a la zona con datos.")
 
     filas = [
@@ -296,7 +305,6 @@ def _mapa_desde_puntos(sub, col_x, col_y, col_pred, vmin, vmax):
     if not dibujado:
         plt.close(fig)
         return None
-    fig.colorbar(im, ax=ax, label="Conductividad (dS/cm)", shrink=0.85)
     ax.set_xlabel(f"Coordenada X — {col_x}")
     ax.set_ylabel(f"Coordenada Y — {col_y}")
     ax.set_aspect("equal")
@@ -305,6 +313,10 @@ def _mapa_desde_puntos(sub, col_x, col_y, col_pred, vmin, vmax):
     ax.ticklabel_format(style="plain", axis="both", useOffset=False)
     ax.tick_params(axis="x", labelrotation=30)
     fig.tight_layout()
+    # Barra a la altura exacta del mapa: se ancla al axes del mapa.
+    divisor = make_axes_locatable(ax)
+    cax = divisor.append_axes("right", size="3.5%", pad=0.25, axes_class=plt.Axes)
+    fig.colorbar(im, cax=cax, label="Conductividad (dS/cm)")
     return fig
 
 
@@ -886,8 +898,13 @@ if res:
                     if fig is None:
                         st.warning("No se pudo dibujar el mapa con estos puntos.")
                     else:
+                        png_mapa = _fig_a_png(fig)
                         st.pyplot(fig)
                         plt.close(fig)
+                        st.download_button(
+                            "⬇️ Descargar mapa (PNG)", data=png_mapa,
+                            file_name="mapa_conductividad.png", mime="image/png",
+                            key="png_mapa_puntos")
                         st.caption("Mapa de temperatura: azul = conductividad baja · "
                                    "rojo = alta. Los ejes son las coordenadas del archivo.")
 
