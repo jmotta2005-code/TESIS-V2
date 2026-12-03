@@ -1,0 +1,8 @@
+# Taste
+- Prefiere sliders (`st.slider`) en el panel de configuración de la barra lateral en lugar de campos numéricos (`st.number_input`) para ajustar los parámetros del modelo; corrigió el cambio a campos numéricos y pidió restaurar los sliders. Confidence: 0.8
+- Quiere que cada parámetro ajustable de la UI tenga una descripción corta de ayuda (tooltip) explicando para qué sirve, qué hace y por qué se modificaría. Confidence: 0.75
+- Prefiere visualizaciones como mapas de calor rellenos (tipo temperatura, p. ej. `tricontourf`) en vez de nubes de puntos, con escala de color azul = valor bajo y rojo = valor alto. Confidence: 0.65
+- Prefiere que las métricas de rendimiento se muestren como un cuadro/tabla compacto junto (al costado) de la gráfica, en lugar de tarjetas de métricas (`st.metric`) dispersas; pidió explícitamente ver la gráfica y "un cuadro al costado" con todos los estadísticos. Confidence: 0.6
+- Prefiere entradas tabulares simples (CSV/Excel con coordenadas y bandas crudas) sobre formatos geoespaciales complejos (GeoTIFF), y que las variables derivadas (índices espectrales) las calcule el sistema automáticamente en vez de exigirlas en el archivo. Confidence: 0.65
+- Espera que la app tolere CSV con formatos numéricos sucios (p. ej. coordenadas con puntos como separador de miles) convirtiéndolos a número automáticamente, en lugar de descartar esas filas como no numéricas. Confidence: 0.6
+- Quiere poder subir varios archivos a la vez (p. ej. exportaciones de Google Earth Engine partidas por tamaño) y que el sistema los concatene, deduplique y ordene por sí solo, en lugar de unirlos manualmente. Prefiere que la herramienta absorba esa complejidad. Confidence: 0.6

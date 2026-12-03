@@ -1,13 +1,18 @@
 """Índices espectrales derivados a partir de bandas.
 
-Las bandas se detectan por nombre (B1, B2, ..., B8A, B11, B12) sin distinguir
+Las bandas se detectan por nombre (B2, ..., B8A, B11, B12) sin distinguir
 mayúsculas/minúsculas. Solo se calcula un índice si el DataFrame contiene todas
 las bandas que necesita.
 """
 import numpy as np
 import pandas as pd
 
-BANDAS = {f"B{i}" for i in range(1, 13)} | {"B8A"}
+# Bandas que procesa el sistema. Se excluyen las atmosféricas de 60 m:
+# B1 (aerosoles), B9 (vapor de agua) y B10 (cirrus). No intervienen en ningún
+# índice de salinidad y llegan a otra escala, así que no deben entrar al modelo.
+BANDAS = {"B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B11", "B12"}
+
+BANDAS_IGNORADAS = {"B1", "B9", "B10"}
 
 
 def _dividir(a, b):
@@ -53,6 +58,20 @@ FORMULAS = {
 }
 
 
+def bandas_ignoradas_presentes(df) -> list:
+    """Columnas del archivo que son bandas atmosféricas (B1, B9, B10).
+
+    El sistema no las usa; se devuelven para poder avisar de que se descartan en
+    lugar de eliminarlas en silencio.
+    """
+    encontradas = []
+    for col in df.columns:
+        clave = str(col).strip().upper().replace(" ", "")
+        if clave in BANDAS_IGNORADAS:
+            encontradas.append(str(col))
+    return encontradas
+
+
 def _detectar_bandas(df: pd.DataFrame) -> dict:
     """Devuelve {banda_normalizada: columna_original}."""
     mapa = {}
@@ -67,20 +86,45 @@ def agregar_indices_espectrales(df: pd.DataFrame) -> tuple[pd.DataFrame, list]:
     """Añade al DataFrame las columnas de índices espectrales calculables.
 
     Devuelve (dataframe_con_indices, nombres_de_columnas_agregadas).
+    Modifica una copia, pero sin duplicar las bandas: las series se toman del
+    propio DataFrame y solo se convierten a float64 las que no lo son. Con un
+    ráster grande, el pico de memoria importa.
     """
     bandas = _detectar_bandas(df)
     if not bandas:
         return df, []
 
-    valores = {b: pd.to_numeric(df[col], errors="coerce").astype("float64")
-               for b, col in bandas.items()}
+    class _Bandas:
+        """Vista de las bandas como float64, convirtiendo solo si hace falta."""
+
+        __slots__ = ("_df", "_mapa", "_cache")
+
+        def __init__(self, df, mapa):
+            self._df = df
+            self._mapa = mapa
+            self._cache = {}
+
+        def __getitem__(self, clave):
+            if clave not in self._cache:
+                s = self._df[self._mapa[clave]]
+                self._cache[clave] = s if s.dtype == "float64" else s.astype("float64")
+            return self._cache[clave]
+
+    valores = _Bandas(df, bandas)
     salida = df.copy()
     agregadas = []
     for nombre, (requeridas, formula) in FORMULAS.items():
+        # Se reutiliza cada fórmula existente como está: solo se le pasa la vista.
         if nombre in salida.columns:
             continue
-        if not all(b in valores for b in requeridas):
+        if not all(b in bandas for b in requeridas):
             continue
-        salida[nombre] = formula(valores).to_numpy()
+        salida[nombre] = _formula_float32(formula, valores)
         agregadas.append(nombre)
     return salida, agregadas
+
+
+def _formula_float32(formula, valores):
+    """Calcula una fórmula y la devuelve en float32 (la mitad de memoria)."""
+    res = formula(valores)
+    return res.to_numpy(dtype="float32", na_value=np.nan)

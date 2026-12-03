@@ -5,6 +5,7 @@ Ejecutar (desde la carpeta frontend):
 """
 import io
 import json
+import os
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -65,15 +66,246 @@ def c_hojas(nombre, tam, _contenido):
 
 
 @st.cache_data(show_spinner=False)
+def c_hojas_ruta(ruta, _mtime):
+    return api.hojas_ruta(ruta)
+
+
+@st.cache_data(show_spinner=False)
 def c_preparar(did, cfg_json):
     return api.preparar(did, json.loads(cfg_json))
 
 
 def elegir_hoja(archivo, clave):
+    if not archivo.name.lower().endswith((".xlsx", ".xls")):
+        return None
     nombres = c_hojas(archivo.name, archivo.size, archivo.getvalue())
     if len(nombres) > 1:
         return st.selectbox(f"Hoja de '{archivo.name}'", nombres, key=f"hoja_{clave}")
     return None
+
+
+def elegir_hoja_ruta(ruta, clave):
+    """Igual que elegir_hoja pero leyendo del disco del backend.
+
+    Devuelve None si la ruta aún no existe o no es un Excel, en vez de fallar
+    mientras el usuario la escribe.
+    """
+    if not ruta.lower().endswith((".xlsx", ".xls")):
+        return None
+    try:
+        nombres = c_hojas_ruta(ruta, os.path.getmtime(ruta))
+    except Exception:  # noqa: BLE001
+        return None
+    if len(nombres) > 1:
+        return st.selectbox(f"Hoja de '{ruta}'", nombres, key=f"hoja_{clave}")
+    return None
+
+
+@st.cache_data(show_spinner=False)
+def c_tif_info(ruta, _mtime):
+    return api.tif_info(ruta)
+
+
+def _vista_previa_tif(ruta):
+    """Si la ruta apunta a un GeoTIFF, muestra sus metadatos, columnas y miniatura."""
+    if not ruta.lower().endswith((".tif", ".tiff")):
+        return
+    try:
+        info = c_tif_info(ruta, os.path.getmtime(ruta))
+    except Exception:  # noqa: BLE001
+        return
+    st.write("**Vista previa del GeoTIFF**")
+    c1, c2 = st.columns([1, 2])
+    with c1:
+        st.image(info["preview_png"], use_container_width=True)
+    with c2:
+        st.dataframe(pd.DataFrame([
+            {"Campo": "Dimensiones",
+             "Valor": f"{info['filas']} × {info['columnas_px']} px"},
+            {"Campo": "Resolución",
+             "Valor": f"{info['res'][0]:g} × {info['res'][1]:g} m"},
+            {"Campo": "CRS", "Valor": info["crs"] or "sin CRS"},
+            {"Campo": "Bandas", "Valor": f"{info['n_bandas']}"},
+            {"Campo": "nodata", "Valor": str(info["nodata"])},
+        ]), hide_index=True, use_container_width=True)
+
+    _resumen_columnas_tif(info)
+
+
+def _resumen_columnas_tif(info):
+    """Comprueba qué trae el GeoTIFF y avisa de lo que falta para predecir."""
+    resumen = info["resumen"]
+    st.write("**¿Qué trae el archivo?**")
+    filas = [
+        {"Elemento": "Coordenadas", "Encontrado": ", ".join(resumen["coordenadas"]) or "—"},
+        {"Elemento": "ID", "Encontrado": ", ".join(resumen["ids"]) or "—"},
+        {"Elemento": "Altura", "Encontrado": ", ".join(resumen["altura"]) or "—"},
+        {"Elemento": "Bandas", "Encontrado": ", ".join(resumen["bandas"]) or "—"},
+    ]
+    if resumen["otras"]:
+        filas.append({"Elemento": "Otras", "Encontrado": ", ".join(resumen["otras"])})
+    if resumen.get("ignoradas"):
+        filas.append({"Elemento": "Ignoradas (atmosféricas)",
+                      "Encontrado": ", ".join(resumen["ignoradas"])})
+    st.dataframe(pd.DataFrame(filas), hide_index=True, use_container_width=True)
+
+    if resumen.get("ignoradas"):
+        st.info("Se ignoran las bandas atmosféricas "
+                f"({', '.join(resumen['ignoradas'])}): no intervienen en los índices "
+                "de salinidad y llegan a otra escala. No entran al modelo.")
+    if not resumen["bandas"]:
+        st.warning("No se reconoce ninguna banda espectral por su etiqueta. El GeoTIFF "
+                   "debe nombrar las bandas (B2, B3, ...) para poder calcular los índices.")
+    if not resumen["coordenadas"]:
+        st.info("Las coordenadas se toman de la georreferencia del ráster, no de una "
+                "columna: cada píxel aporta su x e y.")
+
+    st.write("**Columnas del archivo**")
+    tabla = pd.DataFrame([{
+        "Índice": c["indice"],
+        "Etiqueta en el TIFF": c["etiqueta"],
+        "Categoría": c["categoria"],
+        "Tipo": c["dtype"],
+        "Mín.": None if c["min"] is None else round(c["min"], 3),
+        "Med.": None if c["media"] is None else round(c["media"], 3),
+        "Máx.": None if c["max"] is None else round(c["max"], 3),
+        "% nodata": round(c["pct_nodata"], 1),
+    } for c in info["columnas"]])
+    st.dataframe(tabla, hide_index=True, use_container_width=True)
+    sin_nombre = [c["etiqueta"] for c in info["columnas"] if not c["etiqueta_original"]]
+    if sin_nombre:
+        st.warning("Estas bandas no tienen etiqueta en el archivo y se nombraron por "
+                   f"posición: {', '.join(sin_nombre)}. Verifica que el orden sea correcto.")
+
+
+def _resultado_tif_grande(out):
+    """Muestra el resultado de un GeoTIFF procesado por bloques.
+
+    El CSV completo se queda en el backend (puede pesar cientos de MB); aquí solo
+    se muestran las estadísticas, el mapa y un enlace de descarga.
+    """
+    est, malla = out["estadisticas"], out["malla"]
+    st.subheader("Resultado del GeoTIFF")
+    total, vacios = out["pixeles_totales"], out["pixeles_vacios"]
+    st.caption(f"{out['n_filas']:,} píxeles con datos de {total:,} "
+               f"({100*out['n_filas']/total:.1f}%) · se omitieron {vacios:,} vacíos · "
+               f"ráster {malla['filas']} × {malla['columnas']} · CRS {malla['crs'] or 'sin CRS'}")
+
+    rej = out.get("rejilla")
+    if rej:
+        rejilla = np.array([[np.nan if v is None else v for v in fila]
+                            for fila in rej["datos"]], dtype="float64")
+        extent = rej.get("extent") or [
+            malla["bounds"][0], malla["bounds"][2],
+            malla["bounds"][1], malla["bounds"][3]]
+        fig, ax = plt.subplots(figsize=(10, 7))
+        # Fuera de la cuenca no hay datos: se pinta negro, como si no existiera.
+        fig.patch.set_facecolor("black")
+        ax.set_facecolor("black")
+        cmap = plt.get_cmap("RdYlBu_r").copy()
+        cmap.set_bad("black")
+        im = ax.imshow(np.ma.masked_invalid(rejilla), cmap=cmap, extent=extent,
+                       vmin=float(np.nanmin(rejilla)), vmax=float(np.nanmax(rejilla)),
+                       interpolation="nearest")
+        cb = fig.colorbar(im, ax=ax, label="Conductividad (dS/cm)", shrink=0.85)
+        ax.set_xlabel("Coordenada X (m)")
+        ax.set_ylabel("Coordenada Y (m)")
+        ax.set_aspect("equal")
+        ax.ticklabel_format(style="plain", axis="both", useOffset=False)
+        ax.tick_params(axis="x", labelrotation=30)
+        for obj in (ax, cb.ax):
+            obj.tick_params(colors="white")
+            obj.xaxis.label.set_color("white")
+            obj.yaxis.label.set_color("white")
+        cb.ax.yaxis.label.set_color("white")
+        cb.outline.set_edgecolor("white")
+        paso = rej.get("paso", 1)
+        titulo = "Conductividad — San Camilo"
+        if paso > 1:
+            titulo += f" (reducido ×{paso})"
+        ax.set_title(titulo, fontsize=11, color="white")
+        fig.tight_layout()
+        st.pyplot(fig)
+        plt.close(fig)
+        st.caption("Mapa de temperatura: azul = conductividad baja · rojo = alta · "
+                   "negro = sin datos (fuera de la cuenca). Los ejes son coordenadas del "
+                   "ráster; el área se recorta a la zona con datos.")
+
+    filas = [
+        {"Estadístico": "Mínimo", "Valor": f"{est['min']:.3f} dS/cm"},
+        {"Estadístico": "Media", "Valor": f"{est['media']:.3f} dS/cm"},
+        {"Estadístico": "Mediana", "Valor": f"{est['mediana']:.3f} dS/cm"},
+        {"Estadístico": "Máximo", "Valor": f"{est['max']:.3f} dS/cm"},
+    ]
+    c1, c2 = st.columns([1, 1])
+    with c1:
+        st.write("**Estadísticos de la conductividad**")
+        st.dataframe(pd.DataFrame(filas), hide_index=True, use_container_width=True)
+    with c2:
+        st.write("**Descargar**")
+        try:
+            datos = api.descargar_prediccion(os.path.basename(out["csv_path"]))
+            st.download_button(
+                f"⬇️ Descargar predicciones (CSV, {len(datos)/1e6:.0f} MB)", data=datos,
+                file_name="conductividad_predicha.csv", mime="text/csv")
+        except Exception as e:  # noqa: BLE001
+            st.error(f"No se pudo preparar la descarga: {e}")
+
+
+def _mapa_desde_puntos(sub, col_x, col_y, col_pred, vmin, vmax):
+    """Dibuja el mapa de calor a partir de coordenadas y valores.
+
+    Si los puntos forman una malla regular (exportaciones de Google Earth Engine
+    en CSV, o un GeoTIFF convertido a puntos), se reconstruye la rejilla y se usa
+    ``pcolormesh`` con los ejes en coordenadas reales: es exacto y rápido. Con
+    puntos dispersos se recurre a una interpolación triangular.
+
+    Devuelve la figura o ``None`` si no se pudo dibujar.
+    """
+    fig, ax = plt.subplots(figsize=(10, 7))
+    xs = sub[col_x].to_numpy(dtype="float64")
+    ys = sub[col_y].to_numpy(dtype="float64")
+    vs = sub[col_pred].to_numpy(dtype="float64")
+
+    ux = np.unique(xs)
+    uy = np.unique(ys)
+    if len(ux) * len(uy) == len(sub) and len(ux) > 1 and len(uy) > 1:
+        # Malla regular: cada (x, y) único define una celda de la rejilla.
+        ix = np.searchsorted(ux, xs)
+        iy = np.searchsorted(uy, ys)
+        rejilla = np.full((len(uy), len(ux)), np.nan)
+        rejilla[iy, ix] = vs
+        # Los centros de celda van en los bordes: se extiende medio paso.
+        dx = (ux[1] - ux[0]) / 2 if len(ux) > 1 else 0.5
+        dy = (uy[1] - uy[0]) / 2 if len(uy) > 1 else 0.5
+        im = ax.pcolormesh([ux[0] - dx] + list(ux + dx),
+                           [uy[0] - dy] + list(uy + dy), rejilla,
+                           cmap="RdYlBu_r", vmin=vmin, vmax=vmax, shading="flat")
+        dibujado = True
+    else:
+        try:
+            niveles = np.linspace(vmin, vmax, 51)
+            im = ax.tricontourf(xs, ys, vs, levels=niveles, cmap="RdYlBu_r",
+                                vmin=vmin, vmax=vmax)
+            dibujado = True
+        except Exception:  # noqa: BLE001
+            ax.clear()
+            im = ax.scatter(xs, ys, c=vs, cmap="RdYlBu_r", vmin=vmin, vmax=vmax, s=30)
+            dibujado = True
+
+    if not dibujado:
+        plt.close(fig)
+        return None
+    fig.colorbar(im, ax=ax, label="Conductividad (dS/cm)", shrink=0.85)
+    ax.set_xlabel(f"Coordenada X — {col_x}")
+    ax.set_ylabel(f"Coordenada Y — {col_y}")
+    ax.set_aspect("equal")
+    ax.set_title("Conductividad del suelo", fontsize=11)
+    # Sin notación científica (+8e6) en los ejes: se leen las coordenadas tal cual.
+    ax.ticklabel_format(style="plain", axis="both", useOffset=False)
+    ax.tick_params(axis="x", labelrotation=30)
+    fig.tight_layout()
+    return fig
 
 
 def fig_barh(serie, err=None, color="#2e7d32", xlabel="Importancia"):
@@ -154,31 +386,76 @@ top_n = st.sidebar.slider(
 
 # ---------------------------------------------------------- 1. carga
 st.title("🌲 Panel de entrenamiento – Random Forest")
-col_a, col_b = st.columns(2)
-with col_a:
-    st.subheader("1️⃣ Variables de entrenamiento (X)")
-    archivo_x = st.file_uploader("CSV o Excel con las features", type=["csv", "xlsx", "xls"], key="file_x")
-    hoja_x = elegir_hoja(archivo_x, "x") if archivo_x else None
-with col_b:
-    st.subheader("2️⃣ Variable objetivo (y)")
-    archivo_y = st.file_uploader("CSV o Excel con el target", type=["csv", "xlsx", "xls"], key="file_y")
-    hoja_y = elegir_hoja(archivo_y, "y") if archivo_y else None
+modo_carga = st.radio(
+    "Origen de los datos",
+    ["Leer archivos locales (recomendado para CSV grandes)",
+     "Subir archivos desde el navegador"],
+    horizontal=True,
+    help="Enviar CSV grandes por el navegador obliga a Streamlit a mantener varias copias "
+         "en memoria y provoca MemoryError. Si los archivos están en este mismo equipo, "
+         "indica sus rutas y el backend los leerá directamente del disco.")
 
-if not (archivo_x and archivo_y):
-    st.info("Sube ambos archivos para continuar.")
-    st.stop()
+if modo_carga.startswith("Leer archivos"):
+    col_a, col_b = st.columns(2)
+    with col_a:
+        st.subheader("1️⃣ Variables de entrenamiento (X)")
+        ruta_x = st.text_input("Ruta del CSV/Excel de features", key="ruta_x",
+                               placeholder=r"C:\Users\tu_usuario\Downloads\X.csv")
+        hoja_x = elegir_hoja_ruta(ruta_x, "x") if ruta_x.strip() else None
+    with col_b:
+        st.subheader("2️⃣ Variable objetivo (y)")
+        ruta_y = st.text_input("Ruta del CSV/Excel del target", key="ruta_y",
+                               placeholder=r"C:\Users\tu_usuario\Downloads\y.csv")
+        hoja_y = elegir_hoja_ruta(ruta_y, "y") if ruta_y.strip() else None
 
-clave = (archivo_x.name, archivo_x.size, hoja_x, archivo_y.name, archivo_y.size, hoja_y)
-if st.session_state.get("ds_clave") != clave:
-    try:
-        with st.spinner("Enviando archivos al backend..."):
-            st.session_state["ds"] = api.crear_dataset(archivo_x, archivo_y, hoja_x, hoja_y)
-        st.session_state["ds_clave"] = clave
-        st.session_state.pop("resultado", None)
-        st.session_state.pop("fuga", None)
-    except Exception as e:  # noqa: BLE001
-        st.error(f"{e}")
+    if not (ruta_x.strip() and ruta_y.strip()):
+        st.info("Indica la ruta de ambos archivos para continuar.")
         st.stop()
+
+    clave = ("ruta", ruta_x.strip(), hoja_x, ruta_y.strip(), hoja_y)
+    if st.session_state.get("ds_clave") != clave:
+        try:
+            with st.spinner("Leyendo los archivos desde el disco..."):
+                st.session_state["ds"] = api.crear_dataset_desde_rutas(
+                    ruta_x.strip(), ruta_y.strip(), hoja_x, hoja_y)
+            st.session_state["ds_clave"] = clave
+            st.session_state.pop("resultado", None)
+            st.session_state.pop("fuga", None)
+        except Exception as e:  # noqa: BLE001
+            st.error(f"{e}")
+            st.stop()
+else:
+    col_a, col_b = st.columns(2)
+    with col_a:
+        st.subheader("1️⃣ Variables de entrenamiento (X)")
+        archivo_x = st.file_uploader("CSV o Excel con las features", type=["csv", "xlsx", "xls"],
+                                     key="file_x")
+        hoja_x = elegir_hoja(archivo_x, "x") if archivo_x else None
+        if archivo_x:
+            st.caption(f"{archivo_x.size / 1e6:.1f} MB")
+    with col_b:
+        st.subheader("2️⃣ Variable objetivo (y)")
+        archivo_y = st.file_uploader("CSV o Excel con el target", type=["csv", "xlsx", "xls"],
+                                     key="file_y")
+        hoja_y = elegir_hoja(archivo_y, "y") if archivo_y else None
+        if archivo_y:
+            st.caption(f"{archivo_y.size / 1e6:.1f} MB")
+
+    if not (archivo_x and archivo_y):
+        st.info("Sube ambos archivos para continuar.")
+        st.stop()
+
+    clave = (archivo_x.name, archivo_x.size, hoja_x, archivo_y.name, archivo_y.size, hoja_y)
+    if st.session_state.get("ds_clave") != clave:
+        try:
+            with st.spinner("Enviando archivos al backend..."):
+                st.session_state["ds"] = api.crear_dataset(archivo_x, archivo_y, hoja_x, hoja_y)
+            st.session_state["ds_clave"] = clave
+            st.session_state.pop("resultado", None)
+            st.session_state.pop("fuga", None)
+        except Exception as e:  # noqa: BLE001
+            st.error(f"{e}")
+            st.stop()
 
 ds = st.session_state["ds"]
 did = ds["dataset_id"]
@@ -476,16 +753,16 @@ if res:
             ax.scatter(real, pred, alpha=0.6)
             lim = [min(real.min(), pred.min()), max(real.max(), pred.max())]
             ax.plot(lim, lim, "r--")
-            ax.set_xlabel("Real")
-            ax.set_ylabel("Predicho")
+            ax.set_xlabel("Real (dS/cm)")
+            ax.set_ylabel("Predicho (dS/cm)")
             st.pyplot(fig)
             plt.close(fig)
         with g2:
             st.write("**Estadísticos de rendimiento (test)**")
             filas = [
                 {"Estadístico": "R²", "Valor": f"{r_['r2']:.4f}"},
-                {"Estadístico": "RMSE", "Valor": f"{r_['rmse']:.4f}"},
-                {"Estadístico": "MAE", "Valor": f"{r_['mae']:.4f}"},
+                {"Estadístico": "RMSE (dS/cm)", "Valor": f"{r_['rmse']:.4f}"},
+                {"Estadístico": "MAE (dS/cm)", "Valor": f"{r_['mae']:.4f}"},
             ]
             st.dataframe(pd.DataFrame(filas + filas_stats), hide_index=True,
                          use_container_width=True)
@@ -525,94 +802,104 @@ if res:
         except Exception as e:  # noqa: BLE001
             st.error(f"{e}")
 
-    st.subheader("7️⃣ Mapa de salinidad desde CSV/Excel (coordenadas + bandas)")
-    st.caption("Puedes subir uno o varios archivos (por ejemplo, los CSV separados de Google "
-               "Earth Engine). Se concatenan y ordenan por coordenadas automáticamente. Cada "
-               "archivo debe traer coordenadas (x, y o lon, lat) y las bandas B1–B12; los "
-               "índices se calculan solos. El procesamiento solo se ejecuta al pulsar el botón.")
-    archivos_mapa = st.file_uploader("CSV o Excel con coordenadas y bandas espectrales",
-                                     type=["csv", "xlsx", "xls"], key="file_mapa",
-                                     accept_multiple_files=True)
-    if archivos_mapa:
-        st.caption(f"{len(archivos_mapa)} archivo(s) cargado(s): "
-                   + ", ".join(a.name for a in archivos_mapa))
-        if st.button("🗺️ Predecir distribución de salinidad", type="primary"):
+    st.subheader("7️⃣ Mapa de conductividad desde CSV/Excel/GeoTIFF (coordenadas + bandas)")
+    st.caption("Los datos pueden leerse de una carpeta local (recomendado para muchos archivos) "
+               "o subirse por el navegador. Cada archivo debe traer coordenadas (x, y o lon, lat) "
+               "y las bandas B2–B8, B8A, B11 y B12; los índices se calculan solos. También se "
+               "acepta un GeoTIFF (.tif/.tiff) con las bandas en ese orden. El procesamiento solo "
+               "se ejecuta al pulsar el botón.")
+    modo_mapa = st.radio(
+        "Origen de los datos",
+        ["Leer carpeta local (recomendado para muchos archivos)",
+         "Subir archivos desde el navegador"],
+        horizontal=True,
+        help="Subir decenas de CSV por el navegador puede agotar la memoria de Streamlit "
+             "(MemoryError: deepcopy de los archivos). Si los archivos están en este mismo "
+             "equipo, indica la carpeta y el backend los leerá directamente del disco.")
+    if modo_mapa.startswith("Leer carpeta"):
+        ruta_mapa = st.text_input(
+            "Ruta de la carpeta con los CSV/Excel/GeoTIFF",
+            placeholder=r"C:\Users\tu_usuario\Downloads\export_google_earth_engine")
+        _vista_previa_tif(ruta_mapa.strip())
+        if st.button("🗺️ Predecir distribución de la conductividad", type="primary",
+                     disabled=not ruta_mapa.strip()):
             try:
-                with st.spinner("Uniendo archivos y calculando la salinidad..."):
-                    st.session_state["mapa_pred"] = api.predecir_varios(
-                        res["modelo_id"], archivos_mapa)
+                with st.spinner("Leyendo los archivos y calculando la conductividad..."):
+                    st.session_state["mapa_pred"] = api.predecir_carpeta(
+                        res["modelo_id"], ruta_mapa.strip())
             except Exception as e:  # noqa: BLE001
                 st.error(f"{e}")
+    else:
+        archivos_mapa = st.file_uploader(
+            "CSV, Excel o GeoTIFF con coordenadas y bandas espectrales",
+            type=["csv", "xlsx", "xls", "tif", "tiff"], key="file_mapa",
+            accept_multiple_files=True)
+        if archivos_mapa:
+            st.caption(f"{len(archivos_mapa)} archivo(s) cargado(s): "
+                       + ", ".join(a.name for a in archivos_mapa))
+            if st.button("🗺️ Predecir distribución de la conductividad", type="primary"):
+                try:
+                    with st.spinner("Uniendo archivos y calculando la conductividad..."):
+                        st.session_state["mapa_pred"] = api.predecir_varios(
+                            res["modelo_id"], archivos_mapa)
+                except Exception as e:  # noqa: BLE001
+                    st.error(f"{e}")
 
-        out = st.session_state.get("mapa_pred")
-        if out:
-            try:
-                df_pred = pd.read_csv(io.StringIO(out["csv"]))
-            except Exception as e:  # noqa: BLE001
-                st.error(f"No se pudo interpretar el resultado: {e}")
-                df_pred = None
-            if df_pred is not None:
-                col_pred = next((c for c in df_pred.columns
-                                 if str(c).startswith("prediccion_")), None)
-                if col_pred is None:
-                    st.error("No se encontró la columna de predicción en el resultado.")
+    out = st.session_state.get("mapa_pred")
+    if out and out.get("csv_path"):
+        # Ráster grande: el CSV vive en el backend y no se carga entero aquí.
+        _resultado_tif_grande(out)
+    elif out:
+        try:
+            df_pred = pd.read_csv(io.StringIO(out["csv"]))
+        except Exception as e:  # noqa: BLE001
+            st.error(f"No se pudo interpretar el resultado: {e}")
+            df_pred = None
+        if df_pred is not None:
+            col_pred = next((c for c in df_pred.columns
+                             if str(c).startswith("prediccion_")), None)
+            if col_pred is None:
+                st.error("No se encontró la columna de predicción en el resultado.")
+            else:
+                st.dataframe(df_pred.head(50))
+                columnas = list(df_pred.columns)
+                def_x = detectar_coord(columnas, COLS_X)
+                def_y = detectar_coord(columnas, COLS_Y)
+                idx_x = columnas.index(def_x) if def_x is not None else 0
+                idx_y = (columnas.index(def_y) if def_y is not None
+                         else min(1, len(columnas) - 1))
+                cx, cy = st.columns(2)
+                col_x = cx.selectbox("Columna X / longitud", columnas, index=idx_x)
+                col_y = cy.selectbox("Columna Y / latitud", columnas, index=idx_y)
+                sub = df_pred[[col_x, col_y, col_pred]].copy()
+                sub[col_x] = sub[col_x].map(a_numero)
+                sub[col_y] = sub[col_y].map(a_numero)
+                sub[col_pred] = pd.to_numeric(sub[col_pred], errors="coerce")
+                sub = sub.dropna()
+                if len(sub) == 0:
+                    st.warning("No hay filas con coordenadas y predicción válidas "
+                               "para dibujar el mapa.")
                 else:
-                    st.dataframe(df_pred.head(50))
-                    columnas = list(df_pred.columns)
-                    def_x = detectar_coord(columnas, COLS_X)
-                    def_y = detectar_coord(columnas, COLS_Y)
-                    idx_x = columnas.index(def_x) if def_x is not None else 0
-                    idx_y = (columnas.index(def_y) if def_y is not None
-                             else min(1, len(columnas) - 1))
-                    cx, cy = st.columns(2)
-                    col_x = cx.selectbox("Columna X / longitud", columnas, index=idx_x)
-                    col_y = cy.selectbox("Columna Y / latitud", columnas, index=idx_y)
-                    sub = df_pred[[col_x, col_y, col_pred]].copy()
-                    sub[col_x] = sub[col_x].map(a_numero)
-                    sub[col_y] = sub[col_y].map(a_numero)
-                    sub[col_pred] = pd.to_numeric(sub[col_pred], errors="coerce")
-                    sub = sub.dropna()
-                    if len(sub) == 0:
-                        st.warning("No hay filas con coordenadas y predicción válidas "
-                                   "para dibujar el mapa.")
+                    vmin = float(sub[col_pred].min())
+                    vmax = float(sub[col_pred].max())
+                    fig = _mapa_desde_puntos(sub, col_x, col_y, col_pred, vmin, vmax)
+                    if fig is None:
+                        st.warning("No se pudo dibujar el mapa con estos puntos.")
                     else:
-                        vmin = float(sub[col_pred].min())
-                        vmax = float(sub[col_pred].max())
-                        fig, ax = plt.subplots(figsize=(7, 6))
-                        dibujado = False
-                        if (len(sub) >= 4 and vmax > vmin
-                                and sub[[col_x, col_y]].drop_duplicates().shape[0] >= 3):
-                            try:
-                                niveles = np.linspace(vmin, vmax, 51)
-                                tcf = ax.tricontourf(sub[col_x], sub[col_y], sub[col_pred],
-                                                     levels=niveles, cmap="RdYlBu_r",
-                                                     vmin=vmin, vmax=vmax)
-                                fig.colorbar(tcf, ax=ax, label=col_pred)
-                                dibujado = True
-                            except Exception:  # noqa: BLE001
-                                ax.clear()
-                        if not dibujado:
-                            sc = ax.scatter(sub[col_x], sub[col_y], c=sub[col_pred],
-                                            cmap="RdYlBu_r", vmin=vmin, vmax=vmax, s=30)
-                            fig.colorbar(sc, ax=ax, label=col_pred)
-                        ax.set_xlabel(str(col_x))
-                        ax.set_ylabel(str(col_y))
-                        ax.set_aspect("equal", adjustable="datalim")
-                        fig.tight_layout()
                         st.pyplot(fig)
                         plt.close(fig)
-                        st.caption("Mapa de temperatura: azul = salinidad baja · "
-                                   "rojo = salinidad alta.")
+                        st.caption("Mapa de temperatura: azul = conductividad baja · "
+                                   "rojo = alta. Los ejes son las coordenadas del archivo.")
 
                         s = sub[col_pred]
                         m1, m2, m3, m4 = st.columns(4)
-                        m1.metric("Mínimo", f"{s.min():.3f}")
-                        m2.metric("Media", f"{s.mean():.3f}")
-                        m3.metric("Mediana", f"{s.median():.3f}")
-                        m4.metric("Máximo", f"{s.max():.3f}")
+                        m1.metric("Mínimo", f"{s.min():.3f} dS/cm")
+                        m2.metric("Media", f"{s.mean():.3f} dS/cm")
+                        m3.metric("Mediana", f"{s.median():.3f} dS/cm")
+                        m4.metric("Máximo", f"{s.max():.3f} dS/cm")
                         st.caption(f"Puntos usados: {len(sub)} · variable predicha: "
                                    f"{col_pred.replace('prediccion_', '')}")
 
-                    st.download_button("⬇️ Descargar predicciones (CSV)",
-                                       data=out["csv"].encode("utf-8"),
-                                       file_name="salinidad_predicha.csv", mime="text/csv")
+                st.download_button("⬇️ Descargar predicciones (CSV)",
+                                   data=out["csv"].encode("utf-8"),
+                                   file_name="salinidad_predicha.csv", mime="text/csv")

@@ -8,7 +8,9 @@ import io
 import json
 import math
 import re
+import tempfile
 import uuid
+from pathlib import Path
 from typing import Optional
 
 import joblib
@@ -91,27 +93,336 @@ def _num(v):
         return np.nan
 
 
-def _leer_varios(archivos) -> pd.DataFrame:
-    """Lee y concatena varios CSV/Excel, deduplicando y ordenando por coordenadas."""
+def _norm_nombre(c) -> str:
+    return str(c).strip().upper().replace(" ", "")
+
+
+def _leer_tif_bytes(contenido: bytes):
+    """Convierte los bytes de un GeoTIFF a (dataframe, meta)."""
+    from rasterio.io import MemoryFile
+
+    with MemoryFile(contenido) as memfile:
+        with memfile.open() as src:
+            return ml._tif_desde_dataset(src)
+
+
+def _leer_fuentes(fuentes, features=None):
+    """Lee y concatena varios CSV/Excel/GeoTIFF, deduplicando y ordenando por coordenadas.
+
+    ``fuentes`` es una lista de pares ``(nombre, leer)`` donde ``leer`` es una
+    función sin argumentos que devuelve los bytes del archivo. Se leen de uno en
+    uno, así no se tienen todos los archivos en memoria a la vez.
+
+    Si se pasan ``features`` (las variables del modelo), de cada archivo se
+    conservan solo las coordenadas, las bandas espectrales y esas features, para
+    no cargar en memoria columnas que no se van a usar (clave con muchos CSV).
+
+    Devuelve ``(datos, malla)``, donde ``malla`` describe la rejilla si la fuente
+    fue un GeoTIFF (para poder dibujarlo como ráster) y es ``None`` si no lo fue.
+    """
+    permitidas_norm = set(indices.BANDAS)
+    if features is not None:
+        permitidas_norm |= {_norm_nombre(f) for f in features}
+
     frames = []
-    for a in sorted(archivos, key=lambda f: _natural(f.filename)):
+    malla = None
+    for nombre, leer in sorted(fuentes, key=lambda x: _natural(x[0])):
         try:
-            frames.append(ml.leer_archivo(a.file.read(), a.filename))
+            contenido = leer()
+            try:
+                if str(nombre).lower().endswith((".tif", ".tiff")):
+                    df, meta = _leer_tif_bytes(contenido)
+                    if len(fuentes) == 1:
+                        malla = meta
+                else:
+                    df = ml.leer_archivo(contenido, nombre)
+            finally:
+                # Liberar los bytes antes de seguir: con un TIFF grande, mantener
+                # el buffer y el DataFrame a la vez duplica el pico de memoria.
+                del contenido
         except Exception as e:  # noqa: BLE001
-            raise HTTPException(400, f"No se pudo leer '{a.filename}': {e}")
+            raise HTTPException(400, f"No se pudo leer '{nombre}': {e}")
+        if features is not None:
+            col_x = _detectar_coord(df.columns, COLS_X)
+            col_y = _detectar_coord(df.columns, COLS_Y)
+            extra = {c for c in (col_x, col_y) if c is not None}
+            mantener = [c for c in df.columns
+                        if _norm_nombre(c) in permitidas_norm or c in extra]
+            if mantener:
+                df = df[mantener]
+        frames.append(df)
+
     if not frames:
         raise HTTPException(400, "No se recibió ningún archivo.")
-    datos = pd.concat(frames, ignore_index=True).drop_duplicates().reset_index(drop=True)
+    datos = pd.concat(frames, ignore_index=True, copy=False)
+    del frames
     col_x = _detectar_coord(datos.columns, COLS_X)
     col_y = _detectar_coord(datos.columns, COLS_Y)
     if col_x is not None and col_y is not None:
         try:
             datos[col_x] = datos[col_x].map(_num)
             datos[col_y] = datos[col_y].map(_num)
+            # Deduplicar solo por coordenadas: evita la copia completa de
+            # drop_duplicates() sobre toda la tabla (causa del MemoryError).
+            datos = datos.drop_duplicates(subset=[col_x, col_y], keep="first")
             datos = datos.sort_values([col_y, col_x], kind="stable").reset_index(drop=True)
         except Exception:  # noqa: BLE001
             pass
-    return datos
+    return datos, malla
+
+
+EXTENSIONES = (".csv", ".xlsx", ".xls", ".tif", ".tiff")
+
+# Filas por lote al predecir: acota el pico de memoria del preprocesador.
+LOTE_PRED = 250_000
+
+
+def _leer_upload(a) -> bytes:
+    a.file.seek(0)
+    return a.file.read()
+
+
+def _fuentes_upload(archivos) -> list:
+    return [(a.filename, lambda a=a: _leer_upload(a)) for a in archivos]
+
+
+def _fuentes_carpeta(ruta: str) -> list:
+    p = Path(ruta).expanduser()
+    if not p.exists() or not p.is_dir():
+        raise HTTPException(400, f"La carpeta no existe o no es un directorio: {ruta}")
+    archivos = sorted(f for f in p.iterdir()
+                      if f.is_file() and f.suffix.lower() in EXTENSIONES)
+    if not archivos:
+        raise HTTPException(400, f"No se encontraron archivos {', '.join(EXTENSIONES)} en: {ruta}")
+    return [(f.name, f.read_bytes) for f in archivos]
+
+
+def _faltan_features(m: dict, columnas) -> list:
+    """Completa las features que falten y avisa de las que no se pueden reconstruir.
+
+    Si el modelo espera una banda atmosférica (B1, B9, B10) que el archivo no
+    trae, se rellena con NaN y el imputador del pipeline la sustituye por la
+    mediana: son bandas que el sistema ya no usa. Cualquier otra banda ausente
+    que sí intervenga en un índice espectral es un error real.
+
+    Devuelve la lista de columnas añadidas.
+    """
+    faltan = [c for c in m["features"] if c not in columnas]
+    if not faltan:
+        return []
+
+    usadas_en_indices = {b for _n, (req, _f) in indices.FORMULAS.items() for b in req}
+    reconstruibles, imposibles = [], []
+    for c in faltan:
+        banda = _norm_nombre(c)
+        sobran = banda in indices.BANDAS_IGNORADAS or banda not in usadas_en_indices
+        (reconstruibles if sobran else imposibles).append(c)
+    if imposibles:
+        raise HTTPException(
+            400,
+            f"El archivo no trae bandas que sí usan los índices espectrales: {imposibles}. "
+            f"Tiene: {sorted(str(c) for c in columnas if _norm_nombre(c) in indices.BANDAS)}. "
+            "Vuelve a exportar esas bandas o entrena un modelo sin ellas."
+        )
+    return reconstruibles
+
+
+def _predecir_tif(m: dict, ruta) -> dict:
+    """Predice un GeoTIFF grande por bloques, sin materializar la tabla completa.
+
+    Dos ahorros clave con un ráster real:
+
+    - Se procesa ventana a ventana, nunca el DataFrame completo (16 M de píxeles ×
+      34 variables no caben en 8 GB de RAM).
+    - Se descartan los píxeles **sin datos**. En un recorte de Sentinel-2 el 87%
+      del rectángulo suele estar fuera de la cuenca, con NaN en todas las bandas;
+      predecirlos gasta tiempo y memoria para nada y llenaría el CSV de ruido.
+
+    El CSV se escribe en streaming a un archivo temporal en lugar de construirse
+    como una cadena en memoria.
+    """
+    import rasterio
+
+    with rasterio.open(ruta) as src:
+        n_pix = src.height * src.width
+        malla = {"crs": str(src.crs) if src.crs else None, "res": list(src.res),
+                 "filas": src.height, "columnas": src.width,
+                 "bounds": list(src.bounds)}
+        col_pred = f"prediccion_{m['target']}"
+        bandas_norm = {_norm_nombre(b) for b in indices.BANDAS}
+
+        xs = np.empty(n_pix, dtype="float64")
+        ys = np.empty(n_pix, dtype="float64")
+        preds = np.empty(n_pix, dtype="float32")
+        # Rejilla para dibujar el mapa: NaN fuera de la cuenca, predicción dentro.
+        rejilla = np.full(n_pix, np.nan, dtype="float32")
+        tmp = Path(tempfile.mkstemp(suffix=".csv", prefix="prediccion_")[1])
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="") as f:
+                f.write(f"x,y,{col_pred}\n")
+                pos = 0
+                descartados = 0
+                for df, inicio, total in ml.bloques_tif(src):
+                    # Píxeles con todas las bandas vacías: no hay nada que predecir.
+                    cols_banda = [c for c in df.columns if _norm_nombre(c) in bandas_norm]
+                    vacios = df[cols_banda].isna().all(axis=1).to_numpy()
+                    n_filas = len(df)
+                    if vacios.any():
+                        df = df.loc[~vacios]
+                        descartados += int(vacios.sum())
+                        if df.empty:
+                            continue
+                    df, _ = indices.agregar_indices_espectrales(df)
+                    for c in _faltan_features(m, df.columns):
+                        df[c] = np.nan  # el imputador del pipeline la rellena
+                    pred = _predecir_lotes(m, df)
+                    fin = pos + len(df)
+                    xs[pos:fin] = df["x"].to_numpy()
+                    ys[pos:fin] = df["y"].to_numpy()
+                    preds[pos:fin] = pred
+                    # Cada píxel válido ocupa su posición en la rejilla.
+                    validos = np.zeros(n_filas, dtype=bool)
+                    validos[~vacios] = True
+                    rejilla[inicio:inicio + n_filas][validos] = pred
+                    pd.DataFrame({"x": xs[pos:fin], "y": ys[pos:fin],
+                                  col_pred: preds[pos:fin]}).to_csv(
+                        f, index=False, header=False, chunksize=50_000)
+                    pos = fin
+                    del df, pred
+
+            if pos == 0:
+                raise HTTPException(400, "Ningún píxel del GeoTIFF tiene datos en las bandas.")
+            n_val = pos
+            preview = pd.DataFrame({"x": xs[:50], "y": ys[:50], col_pred: preds[:50]})
+            return {
+                "preview": a_json(preview),
+                "csv_path": str(tmp),
+                "csv_bytes": tmp.stat().st_size,
+                "n_filas": int(n_val),
+                "pixeles_totales": int(n_pix),
+                "pixeles_vacios": int(descartados),
+                "malla": malla,
+                "rejilla": _rejilla_a_lista(rejilla, malla),
+                "estadisticas": {
+                    "min": float(np.nanmin(preds[:n_val])),
+                    "max": float(np.nanmax(preds[:n_val])),
+                    "media": float(np.nanmean(preds[:n_val])),
+                    "mediana": float(np.nanmedian(preds[:n_val])),
+                },
+            }
+        except Exception:
+            import gc
+            gc.collect()  # el archivo ya está cerrado: libera el handle antes de borrar
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+
+def _rejilla_a_lista(rejilla, malla):
+    """Serializa la rejilla para dibujar, recortada al área con datos.
+
+    El rectángulo del GeoTIFF suele incluir grandes zonas vacías alrededor de la
+    cuenca (aquí el 87% de los píxeles). Si se dibuja el rectángulo completo, el
+    área de interés queda aplastada en una esquina. Se recorta a la caja que
+    contiene datos y se devuelve su extensión en **coordenadas reales**, para que
+    los ejes del mapa sean x/y del ráster.
+    """
+    filas, columnas = malla["filas"], malla["columnas"]
+    rejilla = rejilla.reshape(filas, columnas)
+
+    con_datos = ~np.isnan(rejilla)
+    filas_ok = np.where(con_datos.any(axis=1))[0]
+    cols_ok = np.where(con_datos.any(axis=0))[0]
+    if filas_ok.size == 0:
+        return None
+    r0, r1 = int(filas_ok.min()), int(filas_ok.max()) + 1
+    c0, c1 = int(cols_ok.min()), int(cols_ok.max()) + 1
+    recorte = rejilla[r0:r1, c0:c1]
+
+    # Extensión en coordenadas del ráster (bounds = left, bottom, right, top).
+    izq, abajo, der, arriba = malla["bounds"]
+    dx = (der - izq) / columnas
+    dy = (arriba - abajo) / filas
+    extent = [izq + c0 * dx, izq + c1 * dx, arriba - r1 * dy, arriba - r0 * dy]
+
+    alto, ancho = recorte.shape
+    paso = max(1, max(alto, ancho) // 1200)
+    if paso > 1:
+        recorte = recorte[: alto // paso * paso, : ancho // paso * paso]
+        recorte = recorte.reshape(alto // paso, paso, ancho // paso, paso)
+        with np.errstate(all="ignore"):
+            recorte = np.nanmean(recorte, axis=(1, 3))
+    return {"datos": _sin_nan(recorte), "filas": recorte.shape[0],
+            "columnas": recorte.shape[1], "paso": paso, "extent": extent}
+
+
+def _sin_nan(a):
+    """Convierte NaN a None para que el JSON sea válido, redondeando."""
+    return np.where(np.isnan(a), None, np.round(a, 3)).tolist()
+
+
+def _predecir_lotes(m: dict, df: pd.DataFrame):
+    """Predice un DataFrame por lotes, acotando el pico de memoria de sklearn."""
+    lotes = []
+    try:
+        for i in range(0, len(df), LOTE_PRED):
+            lotes.append(m["pipeline"].predict(
+                ml.preparar_X(df.iloc[i:i + LOTE_PRED][m["features"]])))
+    except ValueError as e:
+        if "columns are missing" not in str(e):
+            raise
+        raise HTTPException(
+            400,
+            "El modelo entrenado y este archivo no comparten las mismas variables. "
+            f"El modelo espera {len(m['features'])}; el archivo entrega {len(df.columns)}. "
+            "Suele pasar al predecir con un modelo entrenado con otro export: "
+            "vuelve a entrenar con este mismo archivo."
+        )
+    return np.concatenate(lotes) if lotes else np.array([])
+
+
+def _predecir_df(m: dict, df: pd.DataFrame, malla: Optional[dict] = None) -> dict:
+    df, _ = indices.agregar_indices_espectrales(df)
+    for c in _faltan_features(m, df.columns):
+        df[c] = np.nan  # el imputador del pipeline la rellena
+    col_pred = f"prediccion_{m['target']}"
+    col_x = _detectar_coord(df.columns, COLS_X)
+    col_y = _detectar_coord(df.columns, COLS_Y)
+    coord_cols = [c for c in (col_x, col_y) if c is not None]
+
+    try:
+        preds = _predecir_lotes(m, df)
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"No se pudo predecir: {e}")
+
+    # Salida ligera: coordenadas + predicción (evita copiar toda la tabla y reduce
+    # mucho el tamaño del CSV que se envía al frontend).
+    salida = df[coord_cols].copy() if coord_cols else pd.DataFrame(index=df.index)
+    salida[col_pred] = preds
+    return limpio({"preview": a_json(salida.head(50)), "csv": salida.to_csv(index=False),
+                   "n_filas": len(salida), "malla": malla})
+
+
+def _armar_dataset(df_x: pd.DataFrame, df_y: pd.DataFrame) -> dict:
+    """Calcula índices, guarda el dataset en memoria y devuelve su descripción."""
+    df_x, idx_x = indices.agregar_indices_espectrales(df_x)
+    df_y, idx_y = indices.agregar_indices_espectrales(df_y)
+    did = uuid.uuid4().hex
+    DATASETS[did] = {"x": df_x, "y": df_y}
+    return {
+        "dataset_id": did,
+        "filas_x": len(df_x), "filas_y": len(df_y),
+        "columnas_x": list(map(str, df_x.columns)),
+        "columnas_y": list(map(str, df_y.columns)),
+        "indices_agregados_x": idx_x,
+        "indices_agregados_y": idx_y,
+        "preview_x": a_json(df_x.head(10)),
+        "preview_y": a_json(df_y.head(10)),
+    }
 
 
 # ------------------------------------------------------------------ esquemas
@@ -145,6 +456,11 @@ class TrainConfig(PrepConfig):
     usar_perm: bool = True
     top_n: int = 20
     rf_params: dict
+
+
+class CarpetaReq(BaseModel):
+    ruta: str
+
 
 
 def _datos(did: str, cfg: PrepConfig):
@@ -184,20 +500,121 @@ def crear_dataset(
         df_y = ml.leer_archivo(archivo_y.file.read(), archivo_y.filename, hoja_y)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(400, f"No se pudo leer el archivo: {e}")
-    df_x, idx_x = indices.agregar_indices_espectrales(df_x)
-    df_y, idx_y = indices.agregar_indices_espectrales(df_y)
-    did = uuid.uuid4().hex
-    DATASETS[did] = {"x": df_x, "y": df_y}
-    return {
-        "dataset_id": did,
-        "filas_x": len(df_x), "filas_y": len(df_y),
-        "columnas_x": list(map(str, df_x.columns)),
-        "columnas_y": list(map(str, df_y.columns)),
-        "indices_agregados_x": idx_x,
-        "indices_agregados_y": idx_y,
-        "preview_x": a_json(df_x.head(10)),
-        "preview_y": a_json(df_y.head(10)),
-    }
+    return _armar_dataset(df_x, df_y)
+
+
+class RutasReq(BaseModel):
+    ruta_x: str
+    ruta_y: str
+    hoja_x: Optional[str] = None
+    hoja_y: Optional[str] = None
+
+
+class HojaRutaReq(BaseModel):
+    ruta: str
+
+
+@app.post("/hojas_ruta")
+def hojas_ruta(req: HojaRutaReq):
+    try:
+        return {"hojas": ml.hojas_excel_ruta(req.ruta)}
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"No se pudo leer '{req.ruta}': {e}")
+
+
+@app.post("/tif_info")
+def tif_info(req: HojaRutaReq):
+    """Metadatos y miniatura de un GeoTIFF, para la vista previa antes de predecir."""
+    import base64
+    from rasterio.enums import Resampling
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    ruta = Path(req.ruta).expanduser()
+    if not ruta.is_file():
+        raise HTTPException(400, f"No existe el archivo: {ruta}")
+    try:
+        import rasterio
+        with rasterio.open(ruta) as src:
+            nombres = ml._nombres_bandas_tif(src)
+            # miniatura de la primera banda (o RGB si hay al menos 3), reduciendo por decimación
+            factor = max(1, max(src.height, src.width) // 400)
+            alto = max(1, src.height // factor)
+            ancho = max(1, src.width // factor)
+            canales = min(3, src.count)
+            arr = src.read(list(range(1, canales + 1)), out_shape=(canales, alto, ancho),
+                           resampling=Resampling.average).astype("float64")
+            validos = np.isfinite(arr).all(axis=0)
+            vmin, vmax = np.nanpercentile(arr, [2, 98])
+            fig, ax = plt.subplots(figsize=(4, 4))
+            # Fuera de la cuenca no hay datos: se pinta negro, como si no existiera.
+            ax.set_facecolor("black")
+            if canales == 3:
+                rgb = np.moveaxis(arr, 0, -1)
+                rgb = np.clip((rgb - vmin) / max(vmax - vmin, 1e-9), 0, 1)
+                # Fuera de la cuenca (sin datos) se pinta negro.
+                rgb = np.nan_to_num(rgb, nan=0.0) * validos[..., None]
+                ax.imshow(np.clip(rgb, 0, 1))
+                titulo = "RGB (primeras 3 bandas)"
+            else:
+                cmap = plt.get_cmap("viridis").copy()
+                cmap.set_bad("black")
+                ax.imshow(np.ma.array(arr[0], mask=~validos), cmap=cmap,
+                          vmin=vmin, vmax=vmax)
+                titulo = f"{nombres[0]}"
+            ax.set_title(titulo, fontsize=9)
+            ax.axis("off")
+            fig.tight_layout()
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", dpi=110, bbox_inches="tight")
+            plt.close(fig)
+            png = base64.b64encode(buf.getvalue()).decode("ascii")
+            columnas = ml.inspeccionar_columnas(src)
+            categorias = {}
+            for c in columnas:
+                categorias.setdefault(c["categoria"], []).append(c["etiqueta"])
+            return limpio({
+                "bandas": nombres,
+                "columnas": columnas,
+                "resumen": {
+                    "coordenadas": sorted(categorias.get("coordenada_x", [])
+                                          + categorias.get("coordenada_y", [])),
+                    "ids": categorias.get("id", []),
+                    "altura": categorias.get("altura", []),
+                    "bandas": categorias.get("banda", []),
+                    "ignoradas": categorias.get("ignorada", []),
+                    "otras": categorias.get("otra", []),
+                },
+                "crs": str(src.crs) if src.crs else None,
+                "res": list(src.res),
+                "filas": src.height, "columnas_px": src.width,
+                "n_bandas": src.count,
+                "nodata": src.nodata,
+                "bounds": list(src.bounds),
+                "preview_png": f"data:image/png;base64,{png}",
+            })
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"No se pudo leer el GeoTIFF: {e}")
+
+
+@app.post("/datasets/desde_rutas")
+def crear_dataset_desde_rutas(req: RutasReq):
+    """Crea el dataset leyendo los archivos del disco del servidor.
+
+    Con CSV grandes, enviarlos por el navegador obliga a Streamlit a mantener
+    varias copias en memoria y provoca MemoryError. Leer desde disco lo evita.
+    """
+    rutas = (Path(req.ruta_x).expanduser(), Path(req.ruta_y).expanduser())
+    for p in rutas:
+        if not p.is_file():
+            raise HTTPException(400, f"No existe el archivo: {p}")
+    try:
+        df_x = ml.leer_archivo_ruta(rutas[0], req.hoja_x)
+        df_y = ml.leer_archivo_ruta(rutas[1], req.hoja_y)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, f"No se pudo leer el archivo: {e}")
+    return _armar_dataset(df_x, df_y)
 
 
 @app.post("/datasets/{did}/preparar")
@@ -278,27 +695,52 @@ def predecir(mid: str, archivo: UploadFile = File(...)):
         preds = m["pipeline"].predict(ml.preparar_X(df[m["features"]]))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(400, f"No se pudo predecir: {e}")
-    salida = df.copy()
-    salida[f"prediccion_{m['target']}"] = preds
-    return limpio({"preview": a_json(salida.head(50)), "csv": salida.to_csv(index=False)})
+    col_pred = f"prediccion_{m['target']}"
+    col_x = _detectar_coord(df.columns, COLS_X)
+    col_y = _detectar_coord(df.columns, COLS_Y)
+    coords = [c for c in (col_x, col_y) if c is not None]
+    salida = df[coords].copy() if coords else pd.DataFrame(index=df.index)
+    salida[col_pred] = preds
+    return limpio({"preview": a_json(salida.head(50)), "csv": salida.to_csv(index=False),
+                   "n_filas": len(salida)})
 
 
 @app.post("/modelos/{mid}/predecir_varios")
 def predecir_varios(mid: str, archivos: list[UploadFile] = File(...)):
-    """Predice sobre varios CSV/Excel, concatenándolos y ordenándolos por coordenadas."""
+    """Predice sobre varios CSV/Excel/GeoTIFF, concatenándolos por coordenadas."""
     m = MODELOS.get(mid)
     if m is None:
         raise HTTPException(404, "Modelo no encontrado.")
-    df = _leer_varios(archivos)
-    df, _ = indices.agregar_indices_espectrales(df)
-    faltan = [c for c in m["features"] if c not in df.columns]
-    if faltan:
-        raise HTTPException(400, f"Faltan columnas en los archivos nuevos: {faltan}")
-    try:
-        preds = m["pipeline"].predict(ml.preparar_X(df[m["features"]]))
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(400, f"No se pudo predecir: {e}")
-    salida = df.copy()
-    salida[f"prediccion_{m['target']}"] = preds
-    return limpio({"preview": a_json(salida.head(50)), "csv": salida.to_csv(index=False),
-                   "n_filas": len(salida)})
+    df, malla = _leer_fuentes(_fuentes_upload(archivos), m["features"])
+    return _predecir_df(m, df, malla)
+
+
+@app.post("/modelos/{mid}/predecir_carpeta")
+def predecir_carpeta(mid: str, req: CarpetaReq):
+    """Predice leyendo todos los CSV/Excel/GeoTIFF de una carpeta local del servidor.
+
+    Evita subir los archivos por el navegador (Streamlit copia en memoria todo lo
+    que recibe y con muchas hojas/CSV grandes provoca MemoryError).
+
+    Si la carpeta contiene un único GeoTIFF, se procesa por bloques: un ráster de
+    16 millones de píxeles no cabe en memoria como DataFrame completo.
+    """
+    m = MODELOS.get(mid)
+    if m is None:
+        raise HTTPException(404, "Modelo no encontrado.")
+    fuentes = _fuentes_carpeta(req.ruta)
+    if len(fuentes) == 1 and str(fuentes[0][0]).lower().endswith((".tif", ".tiff")):
+        carpeta = Path(req.ruta).expanduser()
+        return limpio(_predecir_tif(m, carpeta / fuentes[0][0]))
+    df, malla = _leer_fuentes(fuentes, m["features"])
+    return _predecir_df(m, df, malla)
+
+
+@app.get("/predicciones/{nombre}")
+def descargar_prediccion(nombre: str):
+    """Descarga el CSV de una predicción grande, servido desde disco."""
+    ruta = Path(tempfile.gettempdir()) / nombre
+    if not ruta.is_file() or not nombre.endswith(".csv"):
+        raise HTTPException(404, "Predicción no encontrada.")
+    return Response(ruta.read_bytes(), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{nombre}"'})

@@ -66,24 +66,275 @@ ESPACIO_REJILLA = {
 
 
 # ------------------------------------------------------------------ lectura
+_COORD_NAMES = {
+    "x", "lon", "long", "longitude", "longitud", "easting", "este",
+    "coord_x", "coordenada_x", "y", "lat", "latitud", "latitude",
+    "northing", "norte", "coord_y", "coordenada_y",
+}
+
+
 def hojas_excel(contenido: bytes, nombre: str) -> list:
     if nombre.lower().endswith((".xlsx", ".xls")):
         return pd.ExcelFile(io.BytesIO(contenido)).sheet_names
     return []
 
 
+def hojas_excel_ruta(ruta) -> list:
+    if str(ruta).lower().endswith((".xlsx", ".xls")):
+        return pd.ExcelFile(ruta).sheet_names
+    return []
+
+
+def _detectar_sep(contenido: bytes) -> str:
+    """Detecta el separador de un CSV mirando su primera línea (sin cargar todo)."""
+    try:
+        linea = contenido.split(b"\n", 1)[0].decode("utf-8", "ignore")
+    except Exception:  # noqa: BLE001
+        return ","
+    conteo = {s: linea.count(s) for s in (",", ";", "\t")}
+    if not any(conteo.values()):
+        return ","
+    return max(conteo, key=conteo.get)
+
+
+def _reducir_dtypes(df: pd.DataFrame) -> pd.DataFrame:
+    """Baja las columnas numéricas a float32 para ahorrar memoria.
+
+    Las columnas de coordenadas se dejan en float64 para no perder precisión
+    (float32 redondearía la longitud/latitud a ~1 metro).
+    """
+    for c in df.columns:
+        s = df[c]
+        if pd.api.types.is_bool_dtype(s) or not pd.api.types.is_numeric_dtype(s):
+            continue
+        if str(c).strip().lower().replace(" ", "") in _COORD_NAMES:
+            continue
+        df[c] = pd.to_numeric(s, errors="coerce").astype("float32")
+    return df
+
+
 def leer_archivo(contenido: bytes, nombre: str, hoja=None) -> pd.DataFrame:
     n = nombre.lower()
-    buf = io.BytesIO(contenido)
     if n.endswith(".csv"):
-        return pd.read_csv(buf, sep=None, engine="python")
+        sep = _detectar_sep(contenido)
+        df = pd.read_csv(io.BytesIO(contenido), sep=sep, engine="c", low_memory=False)
+        return _reducir_dtypes(df)
     if n.endswith((".xlsx", ".xls")):
-        xls = pd.ExcelFile(buf)
-        return xls.parse(hoja or xls.sheet_names[0])
+        xls = pd.ExcelFile(io.BytesIO(contenido))
+        return _reducir_dtypes(xls.parse(hoja or xls.sheet_names[0]))
     raise ValueError(f"Formato no soportado: {nombre}")
 
 
+def leer_archivo_ruta(ruta, hoja=None) -> pd.DataFrame:
+    """Lee un CSV/Excel/GeoTIFF directamente del disco.
+
+    Evita cargar el archivo entero a bytes y volver a copiarlo en un BytesIO, que
+    es lo que agota la memoria con archivos grandes.
+    """
+    n = str(ruta).lower()
+    if n.endswith(".csv"):
+        with open(ruta, "rb") as f:
+            sep = _detectar_sep(f.read(65536))
+        df = pd.read_csv(ruta, sep=sep, engine="c", low_memory=False)
+        return _reducir_dtypes(df)
+    if n.endswith((".xlsx", ".xls")):
+        xls = pd.ExcelFile(ruta)
+        return _reducir_dtypes(xls.parse(hoja or xls.sheet_names[0]))
+    if n.endswith((".tif", ".tiff")):
+        df, _ = tif_a_dataframe(ruta)
+        return _reducir_dtypes(df)
+    raise ValueError(f"Formato no soportado: {ruta}")
+
+
+def _nombres_bandas_tif(src) -> list:
+    """Nombre de cada banda: su descripción o B{i} por posición."""
+    return [str(d).strip() if d else f"B{i}"
+            for i, d in enumerate(src.descriptions, start=1)]
+
+
+def bloques_tif(src, bloque_px: int = 400_000):
+    """Recorre un GeoTIFF por bloques de filas y devuelve (df, fila_inicial, total).
+
+    Cada ``df`` trae las bandas y las coordenadas de ese bloque, ya en el formato
+    que espera el resto del pipeline. No se materializa la tabla completa: con un
+    ráster de 16 millones de píxeles, armarla entera no cabe en memoria.
+    """
+    import rasterio  # noqa: F401  (asegura el error temprano si falta)
+    from rasterio.windows import Window
+
+    nombres = _nombres_bandas_tif(src)
+    total = src.height * src.width
+    filas_lote = max(1, bloque_px // max(1, src.width))
+    for fi in range(0, src.height, filas_lote):
+        alto = min(filas_lote, src.height - fi)
+        ventana = Window(0, fi, src.width, alto)
+        arr = src.read(window=ventana, masked=True, out_dtype="float32")
+        t = src.window_transform(ventana)
+        fil, col = np.meshgrid(np.arange(alto), np.arange(src.width), indexing="ij")
+        df = pd.DataFrame({nombres[k]: np.asarray(arr[k].filled(np.nan)).ravel()
+                           for k in range(len(nombres))})
+        df["x"] = t.c + (col.ravel() + 0.5) * t.a
+        df["y"] = t.f + (fil.ravel() + 0.5) * t.e
+        del arr
+        yield df, fi * src.width, total
+
+
+def memoria_estimada_mb(n_pixeles: int, n_variables: int) -> float:
+    """Memoria aproximada en MB de la tabla completa (float32 por columna)."""
+    return n_pixeles * n_variables * 4 / 1e6
+
+
+# Píxeles por ventana al leer un GeoTIFF. Más pequeño = menos memoria pico,
+# pero algo más de tiempo por el mayor número de lecturas.
+BLOQUE_TIF = 256
+
+
+def tif_a_dataframe(ruta, bloque: int = BLOQUE_TIF, max_pixeles: int = 60_000_000):
+    """Convierte un GeoTIFF a una fila por píxel con x, y y una columna por banda.
+
+    Devuelve (dataframe, meta) donde meta trae crs, res, filas y columnas.
+    """
+    import rasterio
+
+    with rasterio.open(ruta) as src:
+        return _tif_desde_dataset(src, bloque, max_pixeles)
+
+
+def _tif_desde_dataset(src, bloque: int = BLOQUE_TIF, max_pixeles: int = 60_000_000):
+    """Igual que ``tif_a_dataframe`` pero sobre un dataset de rasterio ya abierto.
+
+    Lee por ventanas y escribe directamente sobre arrays preasignados: así el pico
+    de memoria es el del resultado final, no el de N DataFrames intermedios.
+    Las bandas se guardan en float32 (mitad que float64) y solo x/y en float64,
+    que necesitan precisión para no desplazar el píxel.
+
+    Descarta los píxeles sin cobertura (nodata) en lugar de entregarlos como
+    reflectancia 0.
+    """
+    from rasterio.windows import Window
+
+    n_pix = src.height * src.width
+    if n_pix > max_pixeles:
+        raise ValueError(
+            f"El ráster tiene {n_pix:,} píxeles ({src.height}×{src.width}) y el límite es "
+            f"{max_pixeles:,}. Recorta la zona con gdal_translate o exporta solo el área de "
+            "estudio; con esta tamaño no cabe en memoria."
+        )
+
+    nombres = _nombres_bandas_tif(src)
+    xs = np.empty(n_pix, dtype="float64")
+    ys = np.empty(n_pix, dtype="float64")
+    bandas = {n: np.empty(n_pix, dtype="float32") for n in nombres}
+
+    pos = 0
+    for fi in range(0, src.height, bloque):
+        for ci in range(0, src.width, bloque):
+            alto = min(bloque, src.height - fi)
+            ancho = min(bloque, src.width - ci)
+            ventana = Window(ci, fi, ancho, alto)
+            trozo = alto * ancho
+            arr = src.read(window=ventana, masked=True, out_dtype="float32")
+            t = src.window_transform(ventana)
+            fil, col = np.meshgrid(np.arange(alto), np.arange(ancho), indexing="ij")
+            xs[pos:pos + trozo] = t.c + (col.ravel() + 0.5) * t.a
+            ys[pos:pos + trozo] = t.f + (fil.ravel() + 0.5) * t.e
+            for k, nombre in enumerate(nombres):
+                # float32 antes de filled: un uint16 no puede contener NaN.
+                bandas[nombre][pos:pos + trozo] = np.asarray(arr[k].filled(np.nan)).ravel()
+            del arr
+            pos += trozo
+
+    datos = {"x": xs, "y": ys}
+    datos.update(bandas)
+    meta = {"crs": str(src.crs) if src.crs else None, "res": list(src.res),
+            "filas": src.height, "columnas": src.width, "nodata": src.nodata,
+            "bounds": list(src.bounds)}
+    # copy=False: las columnas ya son ndarrays propios, no se vuelven a duplicar.
+    return pd.DataFrame(datos, copy=False), meta
+
+
 # -------------------------------------------------------------- preparación
+_COORD_RE_ETIQUETA = {
+    "x": ("x", "lon", "long", "longitud", "easting", "este", "coord_x", "coordenada_x"),
+    "y": ("y", "lat", "latitud", "northing", "norte", "coord_y", "coordenada_y"),
+}
+_ID_RE = ("id", "fid", "objectid", "codigo", "code", "gid", "uid", "uuid", "index")
+_ALT_RE = ("alt", "altura", "elev", "elevacion", "msnm", "elevation", "height", "z")
+
+
+def clasificar_banda(nombre) -> str:
+    """Categoriza una columna del archivo según su etiqueta.
+
+    Devuelve ``coordenada_x``, ``coordenada_y``, ``id``, ``altura``, ``banda``,
+    ``ignorada`` (banda atmosférica que el sistema no usa) u ``otra``.
+    """
+    clave = str(nombre).strip().lower().replace(" ", "").replace("_", "")
+    for eje, candidatos in _COORD_RE_ETIQUETA.items():
+        if clave in {c.replace("_", "") for c in candidatos}:
+            return f"coordenada_{eje}"
+    if clave in _ID_RE or clave.endswith("id"):
+        return "id"
+    if clave.upper() in _bandas_ignoradas():
+        return "ignorada"
+    if clave in _ALT_RE or any(clave.startswith(a) for a in _ALT_RE):
+        return "altura"
+    if clave.upper() in _bandas_conocidas():
+        return "banda"
+    return "otra"
+
+
+def _bandas_conocidas() -> set:
+    """Nombres normalizados de las bandas espectrales que reconoce ``indices``."""
+    import indices  # import perezoso: indices no depende de este módulo
+
+    return {str(b).upper().replace(" ", "") for b in indices.BANDAS}
+
+
+def _bandas_ignoradas() -> set:
+    """Bandas atmosféricas (B1, B9, B10) que el sistema descarta."""
+    import indices
+
+    return {str(b).upper().replace(" ", "") for b in indices.BANDAS_IGNORADAS}
+
+
+def inspeccionar_columnas(src, max_lado: int = 1024) -> list:
+    """Describe cada banda del GeoTIFF: etiqueta, tipo, rango, nodata y categoría.
+
+    Sirve para comprobar, antes de predecir, si el archivo trae lo que se espera
+    (coordenadas, un ID, las bandas espectrales y la altura). Los nombres usan
+    la misma regla que la predicción, para que la vista previa no engañe.
+
+    Las estadísticas se calculan sobre una vista reducida del ráster: leer las 13
+    bandas completas solo para sacar mínimos y medias agota la memoria con un
+    archivo grande, y para una vista previa no hace falta.
+    """
+    from rasterio.enums import Resampling
+
+    filas = []
+    etiquetas = src.descriptions
+    nombres = _nombres_bandas_tif(src)
+    factor = max(1, max(src.height, src.width) // max_lado)
+    forma = (max(1, src.height // factor), max(1, src.width // factor))
+    for i in range(1, src.count + 1):
+        descripcion = str(etiquetas[i - 1]).strip() if etiquetas[i - 1] else ""
+        nombre = nombres[i - 1]
+        datos = src.read(i, out_shape=forma, resampling=Resampling.average, masked=True)
+        valores = np.asarray(datos.astype("float32").filled(np.nan), dtype="float64")
+        validos = valores[~np.isnan(valores)]
+        filas.append({
+            "indice": i,
+            "etiqueta": nombre,
+            "etiqueta_original": bool(descripcion),
+            "categoria": clasificar_banda(nombre),
+            "dtype": str(src.dtypes[i - 1]),
+            "min": float(np.nanmin(validos)) if validos.size else None,
+            "max": float(np.nanmax(validos)) if validos.size else None,
+            "media": float(np.nanmean(validos)) if validos.size else None,
+            "pct_nodata": float(100 * np.isnan(valores).mean()),
+        })
+    return filas
+
+
 def es_clasificacion(y: pd.Series) -> bool:
     if y.dtype == "object" or str(y.dtype) in ("category", "bool"):
         return True
@@ -104,6 +355,27 @@ def preparar_X(X: pd.DataFrame) -> pd.DataFrame:
     return X
 
 
+def _es_identificador(s: pd.Series, n: int) -> bool:
+    """Heurística común para columnas que parecen un identificador.
+
+    Un ID es único por fila y, si es numérico, no aporta señal: su valor solo
+    indica el orden de la fila. Se detecta tanto el ID de texto (alta proporción
+    de valores únicos) como el numérico secuencial o con paso constante.
+    """
+    nun = s.nunique(dropna=True)
+    if n <= 20 or nun <= 1:
+        return False
+    if not pd.api.types.is_numeric_dtype(s):
+        return nun / n > 0.9
+    if nun != n:
+        return False
+    v = pd.to_numeric(s, errors="coerce").to_numpy(dtype="float64")
+    if np.isnan(v).any():
+        return False
+    d = np.diff(np.sort(v))
+    return bool(len(d) and np.allclose(d, d[0]))
+
+
 def auto_exclusiones(datos: pd.DataFrame, columnas: list) -> dict:
     out, n = {}, len(datos)
     for c in columnas:
@@ -113,22 +385,25 @@ def auto_exclusiones(datos: pd.DataFrame, columnas: list) -> dict:
             out[c] = "es de tipo fecha/hora"
         elif nun <= 1:
             out[c] = "es constante"
-        elif not pd.api.types.is_numeric_dtype(s) and n > 20 and nun / n > 0.9:
-            out[c] = "parece un ID o texto libre (casi todos los valores únicos)"
+        elif _es_identificador(s, n):
+            out[c] = "parece un identificador (único por fila y sin información)"
     return out
 
 
 def preparar_datos(df_x: pd.DataFrame, df_y: pd.DataFrame, o: dict):
-    """Une X e y, aplica exclusiones y devuelve (X, y, info)."""
+    """Une X e y, aplica exclusiones y devuelve (X, y, info).
+
+    Las variables predictoras salen siempre de ``df_x``. Del archivo de target
+    solo se toma la columna objetivo (y la de ID, si se empareja por ella): así
+    una columna derivada del target que venga en y no puede colarse como feature.
+    """
     col_obj = o["col_objetivo"]
     col_id = o.get("col_id")
     if col_obj not in df_y.columns:
         raise ValueError(f"La columna objetivo '{col_obj}' no está en el archivo de target.")
 
     if col_id:
-        extra_y = [c for c in df_y.columns
-                   if c not in (col_id, col_obj) and c not in df_x.columns]
-        datos = df_x.merge(df_y[[col_id, col_obj] + extra_y], on=col_id, how="inner")
+        datos = df_x.merge(df_y[[col_id, col_obj]], on=col_id, how="inner")
         if datos.empty:
             raise ValueError("La unión por ID no produjo filas. Revisa que los valores coincidan.")
     else:
@@ -138,9 +413,6 @@ def preparar_datos(df_x: pd.DataFrame, df_y: pd.DataFrame, o: dict):
                 "Usa una columna ID o corrige los datos."
             )
         datos = df_x.reset_index(drop=True).copy()
-        for c in df_y.columns:
-            if c != col_obj and c not in datos.columns:
-                datos[c] = df_y[c].reset_index(drop=True)
         datos[col_obj] = df_y[col_obj].reset_index(drop=True)
 
     info = {"filas_union": len(datos)}
@@ -157,9 +429,14 @@ def preparar_datos(df_x: pd.DataFrame, df_y: pd.DataFrame, o: dict):
         if c not in (col_obj, col_id) and not (excluir_tiempo and c == col_tiempo)
     ]
     excluir = o.get("excluir", [])
+    atmosfericas = _bandas_ignoradas()
     motivos = {}
     if o.get("auto_excl", True):
         motivos = auto_exclusiones(datos, [c for c in candidatas if c not in excluir])
+    # Las atmosféricas (B1, B9, B10) nunca entran como predictoras.
+    for c in candidatas:
+        if str(c).strip().upper().replace(" ", "") in atmosfericas:
+            motivos[c] = "banda atmosférica que el sistema no usa"
     features = [c for c in candidatas if c not in excluir and c not in motivos]
     info["motivos"] = motivos
 
@@ -240,7 +517,7 @@ def diagnostico_columnas(X: pd.DataFrame, umbral_card: int) -> pd.DataFrame:
             alertas.append(">30% faltantes")
         if not numerica and nun > umbral_card:
             alertas.append("alta cardinalidad")
-        if n > 20 and nun / n > 0.9 and not pd.api.types.is_float_dtype(s):
+        if _es_identificador(s, n):
             alertas.append("posible ID")
         filas.append({
             "columna": c,

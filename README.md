@@ -1,8 +1,8 @@
 # Sistema de análisis ambiental — Entrenador Random Forest
 
 Aplicación para entrenar y evaluar modelos de **Random Forest** (clasificación o regresión)
-sobre datos ambientales, por ejemplo para predecir la **salinidad del suelo** a partir de
-bandas e índices espectrales.
+sobre datos ambientales, por ejemplo para predecir la **conductividad eléctrica del suelo
+(CE, en dS/cm)** a partir de bandas e índices espectrales.
 
 Está compuesta por dos partes:
 
@@ -81,12 +81,21 @@ Si se cierra una terminal, el servicio correspondiente deja de funcionar.
 
 En la columna **"1️⃣ Variables de entrenamiento (X)"**:
 
+- Elegir el **origen de los datos**:
+  - **Leer archivos locales (recomendado para CSV grandes)**: indicar la ruta del CSV/Excel
+    de X y de y. El backend los lee directamente del disco, sin pasarlos por el navegador;
+    así se evita el `MemoryError` que aparece con archivos grandes.
+  - **Subir archivos desde el navegador**: válido para archivos medianos. El límite de
+    subida está en `frontend/.streamlit/config.toml` (`maxUploadSize`, 4 GB por defecto).
 - Subir un archivo **CSV o Excel** (`.csv`, `.xlsx`, `.xls`) donde **cada fila es una muestra**
   y **cada columna una variable predictora**.
+- **Bandas usadas**: `B2`, `B3`, `B4`, `B5`, `B6`, `B7`, `B8`, `B8A`, `B11` y `B12`.
+  Las **atmosféricas de 60 m** (`B1` aerosoles, `B9` vapor de agua, `B10` cirrus) se
+  descartan: no intervienen en ningún índice de salinidad y llegan a otra escala.
 - Si el Excel tiene varias hojas, aparecerá un selector para elegir la hoja.
-- Si el archivo incluye columnas de bandas espectrales (**B1, B2, ..., B12, B8A**), el sistema
-  **calcula automáticamente índices espectrales** de salinidad (EQSI, SI, NDSI, CRSI, etc.) y los
-  agrega como nuevas variables. Se muestra un aviso con los índices añadidos.
+- Si el archivo incluye columnas de bandas espectrales (**B2, B3, B4, B8, B8A, B11, B12**), el
+  sistema **calcula automáticamente índices espectrales** de salinidad (EQSI, SI, NDSI, CRSI,
+  etc.) y los agrega como nuevas variables. Se muestra un aviso con los índices añadidos.
 
 Ejemplo mínimo:
 
@@ -100,16 +109,25 @@ Ejemplo mínimo:
 En la columna **"2️⃣ Variable objetivo (y)"**:
 
 - Subir otro **CSV o Excel** con la **variable que se quiere predecir** (por ejemplo,
-  `salinidad`).
+  `CE_dS_cm`).
 - El número de filas debe coincidir con el archivo X, **o** ambos archivos deben compartir una
   **columna ID común** para poder emparejarlos.
 
+Los dos archivos pueden tener las **mismas columnas** (ID, bandas y altura sobre el nivel del
+mar). El sistema descarta el ID automáticamente y no duplica las bandas.
+
 Ejemplo:
 
-| salinidad |
-|-----------|
-| 4.2       |
-| 5.1       |
+| ID | B2   | B3   | B4   | B8A  | B11  | altura_msnm | CE_dS_cm |
+|----|------|------|------|------|------|-------------|----------|
+| 1  | 0.12 | 0.18 | 0.22 | 0.35 | 0.41 | 2650        | 4.2      |
+| 2  | 0.13 | 0.17 | 0.21 | 0.33 | 0.39 | 2648        | 5.1      |
+
+- **La variable objetivo se interpreta siempre en dS/cm** (decisiemens por centímetro). Las
+  métricas RMSE y MAE y las predicciones del mapa se muestran en esa unidad.
+- **ID**: se excluye del entrenamiento automáticamente, tanto si es texto como si es numérico
+  secuencial. Para emparejar los archivos por él, elegir *"Por columna ID común"* en el paso 3.
+- **altura_msnm**: si la incluyes, se usa como variable predictora más.
 
 ### Paso 3 — Preparación
 
@@ -169,22 +187,56 @@ descargable.
 > Los datos nuevos deben tener una distribución parecida a la del entrenamiento. Si cambian con
 > el tiempo, conviene reentrenar.
 
-### Paso 7 — Mapa de salinidad desde un CSV/Excel (coordenadas + bandas)
+### Paso 7 — Mapa de conductividad desde CSV/Excel/GeoTIFF (coordenadas + bandas)
 
 Después de revisar las métricas (por ejemplo el **R²**) y si el modelo te convence, puedes
-generar el **mapa de salinidad** de un conjunto de puntos:
+generar el **mapa de conductividad** de un conjunto de puntos:
 
-1. Subir uno o **varios CSV o Excel** con columnas de **coordenadas** (`x`, `y` o `lon`, `lat`)
-   y las **bandas espectrales** (`B1`, `B2`, ..., `B12`). Útil cuando la exportación de Google
-   Earth Engine se parte en varios archivos: se **concatenan y ordenan por coordenadas**
-   automáticamente. **No** hace falta incluir los índices derivados: el sistema los calcula
-   automáticamente a partir de las bandas.
-2. Pulsar **"🗺️ Predecir distribución de salinidad"**. El procesamiento solo se ejecuta al
-   pulsar el botón, no antes.
+1. Elegir el **origen de los datos**:
+   - **Leer carpeta local (recomendado para muchos archivos)**: indicar la ruta de la
+     carpeta (por ejemplo `C:\...\export_gee`) donde están los CSV/Excel/GeoTIFF. El backend
+     los lee directamente del disco, sin pasarlos por el navegador; así se evita el
+     `MemoryError` que aparece al subir decenas de archivos grandes a la vez.
+   - **Subir archivos desde el navegador**: válido para pocos archivos o de tamaño pequeño.
+   Los archivos deben tener columnas de **coordenadas** (`x`, `y` o `lon`, `lat`) y las
+   **bandas espectrales**. Útil cuando la exportación de Google Earth Engine se parte en
+   varios archivos: se **concatenan y ordenan por coordenadas** automáticamente. **No** hace
+   falta incluir los índices derivados: el sistema los calcula a partir de las bandas.
+2. Pulsar **"🗺️ Predecir distribución de la conductividad"**. El procesamiento solo se
+   ejecuta al pulsar el botón, no antes.
 3. El sistema muestra la tabla con las predicciones, un **mapa de temperatura** de la
-   salinidad (**azul = valor bajo, rojo = valor alto**) y estadísticas (mínimo, media, mediana y
-   máximo).
+   conductividad (**azul = valor bajo, rojo = valor alto**) y estadísticas (mínimo, media,
+   mediana y máximo).
 4. Descargar las predicciones con **"⬇️ Descargar predicciones (CSV)"**.
+
+#### GeoTIFF
+
+También se acepta un **GeoTIFF** (`.tif`, `.tiff`) en lugar de CSV/Excel. El sistema:
+
+- Lee el ráster **por ventanas**, sin cargarlo entero en memoria (1 millón de píxeles en
+  ~0.15 s).
+- Toma las **bandas por su descripción** (`B2`, `B11`, ...). Si el archivo no las nombra, se
+  asignan por posición como `B1`, `B2`, ... y conviene verificar el orden.
+- Convierte los píxeles **nodata** en valores vacíos en lugar de reflectancia 0.
+- Muestra una **vista previa** con dimensiones, resolución, CRS, bandas y una miniatura.
+- Lista **cada columna con la etiqueta tal como está dentro del TIFF**, su categoría
+  (coordenada, ID, altura, banda u otra), el tipo de dato, mínimo / mediana / máximo y el % de
+  píxeles nodata. Así se comprueba antes de predecir que el archivo trae lo esperado.
+- Si el GeoTIFF no nombra las bandas, se asignan `B1`, `B2`, ... por posición y se avisa en
+  la vista previa.
+- El tamaño está acotado a **60 millones de píxeles** (la memoria disponible no da para más).
+  Si el ráster es mayor, hay que recortar el área de estudio, p. ej. con `gdal_translate`:
+  `gdal_translate -projwin xmin ymax xmax ymin entrada.tif recorte.tif`.
+- Un GeoTIFF suelto en la carpeta se procesa **por bloques**: se predice ventana a ventana y
+  nunca se arma la tabla completa en memoria. Es lo que permite un ráster de **16 millones de
+  píxeles** (13 bandas) en un equipo de 8 GB, cuando antes daba `MemoryError`.
+- En ese caso el CSV completo (puede pesar ~500 MB) se escribe **en el backend** y la interfaz
+  muestra una vista previa, los estadísticos y un botón de descarga, sin cargar el CSV entero.
+- Dibuja el mapa como **ráster con `imshow`** en vez de una nube de puntos: con 1 millón de
+  píxeles tarda ~0.3 s frente a ~20 s.
+
+> Las coordenadas del GeoTIFF salen en su propio CRS (p. ej. UTM en metros). Si entrenaste
+> con coordenadas geográficas (grados), la escala no coincide.
 
 > Usa datos con la **misma escala de reflectancia** que los de entrenamiento (por ejemplo,
 > ambas en 0–1 o ambas en 0–10000). Si no coinciden, las predicciones no tendrán sentido.
@@ -196,6 +248,8 @@ generar el **mapa de salinidad** de un conjunto de puntos:
 | Problema | Causa / solución |
 |----------|------------------|
 | "No se pudo conectar con el backend" | El backend no está corriendo. Iniciarlo con `uvicorn main:app --port 8000`. |
+| `MemoryError` o la carga se queda colgada | Los CSV son grandes para subirlos por el navegador. Usar **"Leer archivos locales"** e indicar la ruta de los archivos. |
+| "The file exceeds the maximum allowed size" | Subir `maxUploadSize` en `frontend/.streamlit/config.toml` (por defecto 4 GB). |
 | "Formato no soportado" | Solo se aceptan `.csv`, `.xlsx` y `.xls` en la carga de datos. |
 | "Los archivos tienen distinto número de filas" | Usar una **columna ID común** o corregir los datos. |
 | "Faltan columnas en el archivo nuevo" | El archivo de predicción debe tener las mismas variables usadas al entrenar. |
